@@ -4,18 +4,18 @@
 
 # somtum.fun
 
-somtum.fun is an [osu!](https://osu.ppy.sh) private server from Thailand. Since October 2026 it runs on **[TomYum-OSS](https://docs.somtum.fun)**, our own osu! server written in C#. It serves osu!(stable), osu!lazer (through our **TumThai** client) and the old 2008-2015 clients, all on **one shared leaderboard**. The website is a fork of ppy's own osu-web. Everything runs in Podman containers on one Oracle Cloud ARM machine, behind Cloudflare.
+somtum.fun is an [osu!](https://osu.ppy.sh) private server from Thailand. Since October 2026 it runs on **[TomYum-OSS](https://docs.somtum.fun)**, our own osu! server written in C#. It serves osu!(stable), osu!lazer (through our **TumThai** client) and the old 2008-2015 clients, all on **one shared leaderboard**. The main website is a fork of ppy's own osu-web, alongside a classic 2008-2015 website at **old.somtum.fun**. Everything runs in Podman containers on an Oracle Cloud ARM machine behind Cloudflare, with an Azure edge VM handling IRC and legacy TCP bancho over WireGuard.
 
-**Website:** [osu.somtum.fun](https://osu.somtum.fun) · **Docs:** [docs.somtum.fun](https://docs.somtum.fun)
+**Website:** [osu.somtum.fun](https://osu.somtum.fun) · **Classic site:** [old.somtum.fun](https://old.somtum.fun) · **Docs:** [docs.somtum.fun](https://docs.somtum.fun)
 
 ## Service Architecture
 
 ```mermaid
 flowchart TB
     subgraph Clients["Players"]
-        stable(["osu!(stable)<br/>Somtum Launcher / Patcher"])
+        stable(["osu!(stable)<br/>Somtum Launcher / Somtum Client"])
         legacy(["Old clients 2008-2015"])
-        lazer(["TumThai (lazer)<br/>Windows · Linux · macOS · Android"])
+        lazer(["TumThai & TumThai!Next (lazer)<br/>Windows · Linux · macOS · Android"])
         web(["Web Browser"])
         irc(["IRC clients & bots"])
         dclient(["Discord"])
@@ -23,6 +23,10 @@ flowchart TB
 
     subgraph CF["Cloudflare (DNS · CDN · DDoS · SSL)"]
         cf{{"Proxy & Cache"}}
+    end
+
+    subgraph Edge["Microsoft Azure — East Asia Edge VM"]
+        edgegw{{"TomYum.Gateway & Caddy<br/>IRC :6667 · pre-2014 HTTP/TCP bancho"}}
     end
 
     subgraph OCI["Oracle Cloud — ARM VM, Podman"]
@@ -36,17 +40,20 @@ flowchart TB
 
         subgraph Website["Website"]
             osuweb["osu-web fork<br/>(PHP/Laravel + Octane)"]
+            oldweb["old-web<br/>(Go · classic 2008-2015 site)"]
             jobs["job · scheduler<br/>notification-server"]
         end
 
         subgraph Processing["Score processing"]
             scoreproc["score-processor<br/>(ppy's, pp & stats)"]
             indexer["score-indexer<br/>(ppy's)"]
-            ppside["pp-sidecar ·<br/>difficulty-lookup-cache"]
+            ppside["pp-sidecar (Rust) ·<br/>difficulty-lookup-cache"]
+            plara["tomyum-plara<br/>(custom ruleset pp)"]
             circleguard["circleguard<br/>(replay checks)"]
         end
 
         subgraph Others["Other services"]
+            bmcache["tomyum-beatmap-cache<br/>(C# · 20 GB .osz mirror cache)"]
             payments["payments-service<br/>(Python/FastAPI)"]
             qat["BN Management (qat)<br/>(Node.js)"]
         end
@@ -69,7 +76,7 @@ flowchart TB
 
     subgraph ExternalAPIs["External APIs"]
         osuapi["osu! API"]
-        mirror["catboy.best mirror"]
+        mirror["osu.direct / catboy.best mirrors"]
         discordapi["Discord"]
         truemoney["TrueMoney / PromptPay"]
         stripe["Stripe"]
@@ -77,27 +84,31 @@ flowchart TB
 
     stable & legacy -->|"c.somtum.fun"| cf
     lazer -->|"osu. / spectator.somtum.fun"| cf
-    web --> cf
+    web -->|"osu. / old. / beatmaps."| cf
     cf --> hostcaddy --> caddy
-    legacy -.->|"TCP bancho (pre-2014)"| tomyum
-    irc -->|"irc.somtum.fun:6667"| tomyum
+    legacy -.->|"server.somtum.fun (HTTP & TCP bancho)"| edgegw
+    irc -->|"irc.somtum.fun:6667"| edgegw
+    edgegw -.->|"WireGuard"| caddy
     dclient <--> tomyum
 
     caddy --> tomyum & osuweb & spectator
-    hostcaddy --> payments & qat & dl
+    hostcaddy --> oldweb & bmcache & payments & qat & dl
 
     osuweb --> mysql & redis & es
+    oldweb --> mysql & redis & osuweb
     jobs --> mysql & redis
     tomyum --> mysql & redis & files
     spectator --> mysql & redis
     scoreproc --> mysql
     indexer --> es
     tomyum --> ppside & circleguard
+    osuweb --> plara
     qat --> mongo
     qat -->|"OAuth & groups"| osuweb
     payments -->|"supporter tags"| mysql
 
     tomyum --> osuapi & mirror & discordapi
+    bmcache --> mirror
     payments --> truemoney & stripe
 
     mysql & files & mongo --> backup
@@ -114,9 +125,9 @@ flowchart TB
     classDef backup fill:#fff8e1,stroke:#f9a825,color:#f57f17
 
     class stable,legacy,lazer,web,irc,dclient client
-    class cf,hostcaddy,caddy proxy
-    class tomyum,spectator,osuweb,jobs,payments,qat game
-    class scoreproc,indexer,ppside,circleguard internal
+    class cf,edgegw,hostcaddy,caddy proxy
+    class tomyum,spectator,osuweb,oldweb,jobs,bmcache,payments,qat game
+    class scoreproc,indexer,ppside,plara,circleguard internal
     class mysql,redis,es,mongo,files,dl data
     class osuapi,mirror,discordapi,truemoney,stripe external
     class backup,offsite backup
@@ -127,36 +138,41 @@ flowchart TB
 | Service | Language | Purpose |
 |---|---|---|
 | **TomYum** | C# / .NET 10 | The game server: bancho for stable and the old clients (HTTP and TCP), `/web` endpoints, lazer APIs, IRC, beatmap uploads, anti-cheat checks, the Discord bot (as a plugin) |
-| **osu-web (fork)** | PHP / Laravel + TypeScript | The website: profiles, rankings, beatmaps, forums, wiki, news, store, staff panel; osu!'s API v2 for TumThai |
-| **tomyum-spectator** | C# | lazer multiplayer, spectating and metadata (SignalR) |
+| **osu-web (fork)** | PHP / Laravel + TypeScript | The main website: profiles, rankings, beatmaps, forums, wiki, news, store, staff panel; osu!'s API v2 for TumThai |
+| **old-web** | Go | Classic 2008-2015 osu! website at `old.somtum.fun` (supports plain HTTP for retro browsers and legacy device verification) |
+| **tomyum-spectator** | C# | lazer multiplayer, spectating and metadata (SignalR), including live stable-to-lazer spectating |
+| **tomyum-beatmap-cache** | C# / .NET 10 | Disk-backed `.osz` beatmap mirror cache (20 GB LRU) at `beatmaps.somtum.fun` |
 | **score-processor / score-indexer** | C# (ppy's) | pp and stats for every score; search index of scores |
-| **pp-sidecar / difficulty-lookup-cache** | C# | Difficulty and pp calculation |
+| **pp-sidecar / difficulty-lookup-cache** | Rust / C# | Relax/Autopilot pp calculation and beatmap difficulty lookup cache |
+| **tomyum-plara** | C# / .NET 10 | Star rating and pp calculation for custom osu!lazer rulesets (`sentakki`, `tau`, `rush!`, `hishigata`, …) |
 | **circleguard** | Python | Replay checks after a score is submitted |
+| **TomYum.Gateway** | C# / .NET 10 | Edge relay on Azure for IRC (`6667`) and pre-2014 TCP bancho (`13380-13384`), tunneled over WireGuard |
 | **payments-service** | Python / FastAPI | The store: TrueMoney, PromptPay and Stripe |
-| **BN Management (qat)** | Node.js + MongoDB | BN applications and evaluations at bn.somtum.fun |
-| **Plugins** | C# | `tomyum.dan` (osu!dan), `tomyum.votes` (osu-server-list votes), bancho.py's v1 API, metrics, the Discord bot |
+| **BN Management (qat)** | Node.js + MongoDB | BN applications and evaluations at `bn.somtum.fun` |
+| **Plugins** | C# | `tomyum.discord` (Discord bot), `tomyum.stable-spectate` (live stable-to-lazer spectating), `tomyum.dan` (osu!dan), `tomyum.votes` (osu-server-list votes), `tomyum.bpy-api` (bancho.py v1 API), `tomyum.droid`, `tomyum.circleguard`, metrics |
 
 ### Clients
 
 | Client | What it is |
 |---|---|
-| **TumThai** | Our osu!lazer client (Windows, Linux, macOS, Android), the only lazer client that can submit scores |
-| **Somtum Launcher** | Installs, updates and starts TumThai, osu!(stable) and the old clients (Windows and Linux) |
-| **Somtum Patcher** | Starts osu!(stable) with our anti-cheat, plus Relax/Autopilot support |
-| **Legacy clients** | 75 osu! builds from 2008 to 2015, rebuilt to run on somtum.fun with our anti-cheat |
+| **TumThai & TumThai!Next** | Our osu!lazer clients (Windows, Linux, macOS, Android) with the `osu!(stable)` theme and custom ruleset support |
+| **Somtum Launcher** | Installs, updates and launches TumThai, Somtum Client and legacy builds (Rust, Windows and Linux) |
+| **Somtum Client** | Our patched osu!(stable) client with Relax/Autopilot support, osu!direct and in-game auto-updates |
+| **Legacy clients** | 73 osu! builds from 2008 to 2015, rebuilt to run on somtum.fun |
 
 ## Communication Patterns
 
-- **Shared database**: TomYum, the website, ppy's processors and payments-service all use the same MySQL (osu-web's schema), so stable and lazer scores sit in the same tables and the same leaderboards.
-- **Redis**: sessions, cache and queues shared by TomYum and the website.
+- **Shared database**: TomYum, osu-web, old-web (read-only DB user + osu-web API), ppy's processors and payments-service all share the same MySQL (osu-web's schema), so stable and lazer scores sit in the same tables and the same leaderboards.
+- **Redis**: sessions, cache (isolated DBs) and queues shared by TomYum, osu-web, old-web and tomyum-spectator.
 - **Elasticsearch**: score, beatmap, user and wiki search for the website.
-- **HTTP**: the website ↔ TomYum (admin API, registration checks), qat ↔ the website (OAuth and groups).
+- **HTTP**: osu-web ↔ TomYum (admin API, registration checks), osu-web → tomyum-plara (custom ruleset pp), qat ↔ osu-web (OAuth and groups), tomyum-beatmap-cache → upstream mirrors.
+- **WireGuard**: Azure edge (`TomYum.Gateway` + Caddy) ↔ Oracle Cloud VM for isolated raw TCP traffic (`irc.` and `server.`).
 
 ### Score Submission Flow
 
 1. **osu!(stable) and the old clients** send their score to TomYum (`c.somtum.fun` / `osu.somtum.fun/web`). **TumThai** gets a score token from the website's API v2 and submits there.
 2. The anti-cheat must vouch for the client: TumThai is checked against our list of allowed builds, stable and the old clients need our anti-cheat running. Without that, players can still play, but scores don't submit.
-3. The score is written to MySQL, and ppy's score-processor works out its pp and the player's stats.
+3. The score is written to MySQL, and ppy's score-processor (or `tomyum-plara` for custom rulesets) works out its pp and the player's stats.
 4. The score-indexer puts it in Elasticsearch for the website's leaderboards and search.
 5. circleguard checks the replay, and anything suspicious goes to staff on Discord.
 6. The Discord bot posts new scores, and medals are awarded (including our custom medals).
@@ -168,28 +184,29 @@ Players can host their own beatmaps, uploaded **in-game** from both stable (`osu
 1. TomYum checks the player's session and reads the `.osz`.
 2. Maps that already exist on osu! are refused.
 3. The set gets its own somtum.fun ID and is saved as **pending**.
-4. The upload is posted on Discord; BNs and the NAT take it from there (bn.somtum.fun).
+4. The upload is posted on Discord; BNs and the NAT take it from there (`bn.somtum.fun`).
 
 ## Tech Stack
 
 | Category | Technologies |
 |---|---|
-| **Languages** | C#, PHP, TypeScript, Python, JavaScript |
+| **Languages** | C#, PHP, TypeScript, Go, Rust, Python, JavaScript |
 | **Frameworks** | ASP.NET Core (.NET 10), Laravel + Octane, FastAPI, SignalR |
 | **Databases** | MySQL 8.4, Redis 7.4, Elasticsearch 7.17, MongoDB 7 |
-| **Game client** | TumThai (fork of osu!lazer) |
+| **Game client** | TumThai (fork of osu!lazer), Somtum Client (osu!stable), Somtum Launcher |
 | **Anti-cheat** | pkms (client side), circleguard (replays), build allow-list |
 | **Containers** | Podman + Compose |
-| **Reverse Proxy** | Caddy |
-| **External APIs** | osu! API, catboy.best, Discord, TrueMoney, PromptPay, Stripe |
+| **Reverse Proxy & Tunneling** | Caddy, WireGuard |
+| **External APIs** | osu! API, osu.direct, catboy.best, Discord, TrueMoney, PromptPay, Stripe |
 
 ## Infrastructure
 
 | Provider | Purpose |
 |---|---|
-| **Oracle Cloud** | ARM VM: hosts every service |
-| **Cloudflare** | DNS, CDN, DDoS protection, SSL (Origin certificate) |
-| **Caddy** | TLS on the host, routing inside the stack |
+| **Oracle Cloud** | ARM VM: hosts the main game, web, database and caching stack |
+| **Microsoft Azure** | East Asia edge VM: `TomYum.Gateway` + Caddy over WireGuard for IRC and pre-2014 bancho |
+| **Cloudflare** | DNS, CDN, DDoS protection, rate limiting, SSL (Origin certificate) |
+| **Caddy** | TLS on the host, routing inside the stack and on the edge |
 | **Podman** | Container runtime |
 | **Off-site server (Thailand)** | Backups, pulled read-only from the Oracle VM |
 
@@ -206,24 +223,26 @@ Backups live on a **separate server in Thailand**, away from the Oracle VM, and 
 
 - **Pull, not push:** the backup server pulls from the game server with a read-only key. The game server has no way to reach the backup server, so someone who broke into it still couldn't delete or change the backups.
 - **Checked every night:** the dumps are verified, the snapshot repository is checked (and a sample of it read back weekly), and failures are posted to staff on Discord.
-- The search index isn't backed up: it's rebuilt from the database.
+- The search index and beatmap cache aren't backed up: the search index is rebuilt from the database and the beatmap cache refills from upstream mirrors.
 
 ### Domain Routing
 
 | Domain | Service | Notes |
 |---|---|---|
-| `osu.somtum.fun` | Website + TomYum | The website and API v2; `/web/*` goes to TomYum |
+| `osu.somtum.fun` | Website + TomYum | Main website and API v2; `/web/*` goes to TomYum |
+| `old.somtum.fun` | old-web | Classic 2008-2015 website (HTTPS and plain HTTP) |
+| `beatmaps.somtum.fun` | tomyum-beatmap-cache | Disk-backed `.osz` beatmap mirror cache (`/d/*`) |
 | `c` / `c1`–`c6` / `ce` / `cho` `.somtum.fun` | TomYum | osu!(stable) bancho |
 | `spectator.somtum.fun` | tomyum-spectator | lazer multiplayer, spectating, metadata |
 | `a` / `b` / `s` / `assets` `.somtum.fun` | TomYum / website | Avatars, beatmap previews, static files |
 | `api.somtum.fun` | TomYum | bancho.py-style API |
 | `payment.somtum.fun` | payments-service | Store payments |
 | `bn.somtum.fun` | qat | BN Management |
-| `dl.somtum.fun` | Static files | TumThai, launcher, patcher and legacy client downloads |
+| `dl.somtum.fun` | Static files | TumThai, Somtum Client, Somtum Launcher, legacy clients and companion tools |
 | `docs.somtum.fun` | Static site | TomYum-OSS docs |
 | `status.somtum.fun` | Gatus + Prometheus | Server status (monitored from a separate machine) |
 | `somtum.fun` / `www` | Redirect | Old links go to `osu.somtum.fun` |
-| `irc.somtum.fun:6667` | TomYum | IRC (DNS only) |
-| `server.somtum.fun:13380-13384` | TomYum | TCP bancho for pre-2014 clients (DNS only) |
+| `irc.somtum.fun:6667` | Azure Edge → TomYum | IRC (DNS only, relayed over WireGuard) |
+| `server.somtum.fun` | Azure Edge → TomYum | Pre-2014 HTTP/HTTPS & TCP bancho `13380-13384` (DNS only, relayed over WireGuard) |
 
-The web subdomains sit behind the Cloudflare proxy. IRC and the old TCP bancho connect directly.
+All web subdomains sit behind the Cloudflare proxy. IRC and pre-2014 bancho terminate on the isolated Azure edge VM and tunnel back over WireGuard.
